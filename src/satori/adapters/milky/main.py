@@ -28,6 +28,7 @@ class MilkyWebsocketAdapter(MilkyBaseAdapter):
             self.event_url = self.event_url.update_query(access_token=self.token)
         self.connection = None
         self.close_signal = asyncio.Event()
+        self._consumer_task: asyncio.Task[None] | None = None
 
     async def launch(self, manager: Launart):
         async with self.stage("preparing"):
@@ -37,6 +38,10 @@ class MilkyWebsocketAdapter(MilkyBaseAdapter):
             await self.connection_daemon(manager, self.session)
 
         async with self.stage("cleanup"):
+            if self._consumer_task is not None and not self._consumer_task.done():
+                self._consumer_task.cancel()
+                await asyncio.gather(self._consumer_task, return_exceptions=True)
+            self._consumer_task = None
             if self.connection and not self.connection.closed:
                 await self.connection.close()
             if self.session:
@@ -53,7 +58,7 @@ class MilkyWebsocketAdapter(MilkyBaseAdapter):
             if self.token:
                 headers.setdefault("Authorization", f"Bearer {self.token}")
             try:
-                self.connection = await session.ws_connect(self.event_url, headers=headers)
+                self.connection = await session.ws_connect(self.event_url, headers=headers, heartbeat=30.0)
             except Exception as e:
                 logger.error(f"Milky adapter websocket connect failed: {e}")
                 if not await policy.sleep():
@@ -96,20 +101,33 @@ class MilkyWebsocketAdapter(MilkyBaseAdapter):
 
     async def message_handle(self):
         assert self.connection is not None
-        async for msg in self.connection:
-            if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED):
+        queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=self.event_queue_maxsize)
+        consumer_task = asyncio.create_task(self._consume_events(queue))
+        self._consumer_task = consumer_task
+        closed = False
+        try:
+            async for msg in self.connection:
+                if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED):
+                    closed = True
+                    break
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                try:
+                    data = decode(msg.data)
+                except Exception as e:  # pragma: no cover - defensive
+                    logger.error(f"Failed to decode milky event: {e}")
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                self._enqueue_event(queue, data)
+            await queue.join()
+            if closed:
                 self.close_signal.set()
-                break
-            if msg.type != aiohttp.WSMsgType.TEXT:
-                continue
-            try:
-                data = decode(msg.data)
-            except Exception as e:  # pragma: no cover - defensive
-                logger.error(f"Failed to decode milky event: {e}")
-                continue
-            if not isinstance(data, dict):
-                continue
-            await self.handle_event(data)
+        finally:
+            consumer_task.cancel()
+            await asyncio.gather(consumer_task, return_exceptions=True)
+            if self._consumer_task is consumer_task:
+                self._consumer_task = None
 
     async def _handle_disconnect(self):
         await super()._handle_disconnect()

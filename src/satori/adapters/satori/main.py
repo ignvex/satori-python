@@ -83,8 +83,7 @@ class SatoriAdapter(BaseAdapter[SatoriAdapterConfig]):
                 return Response(str(e), status_code=500)
         if acc := self.account:
             return Response(await self.account.protocol.download(f"internal:{acc.platform}/{acc.self_id}/{path}"))
-        async with self.server.session.get(path) as resp:
-            return Response(await resp.read())
+        return Response("No account found", status_code=404)
 
     async def get_logins(self) -> list[Login]:
         if not (acc := self.account):

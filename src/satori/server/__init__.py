@@ -41,12 +41,13 @@ from yarl import URL
 
 from satori.const import Api, EventType
 from satori.exception import ActionFailed
-from satori.model import Event, Meta, ModelBase, Opcode
+from satori.model import Event, Identify, Meta, ModelBase, Opcode
 from satori.utils import decode
 
 from .adapter import Adapter as Adapter
 from .connection import WebsocketConnection
 from .formdata import parse_content_disposition as parse_content_disposition
+from .formdata import sanitize_filename
 from .model import Provider as Provider
 from .model import Request as Request
 from .model import Router as Router
@@ -73,19 +74,19 @@ StarletteRequest.json = _json
 async def _request_handler(
     action: str, request: StarletteRequest, func: RouteCall[Any, Any], platform: str, self_id: str
 ):
-    if action == Api.UPLOAD_CREATE:
-        async with request.form() as form:
-            res = await func(
-                Request(
-                    request,
-                    action,
-                    form,
-                    platform=platform,
-                    self_id=self_id,
-                )
-            )
-            return JSONResponse(content=res)
     try:
+        if action == Api.UPLOAD_CREATE:
+            async with request.form() as form:
+                res = await func(
+                    Request(
+                        request,
+                        action,
+                        form,
+                        platform=platform,
+                        self_id=self_id,
+                    )
+                )
+                return JSONResponse(content=res)
         if request.method == "GET":
             params = dict(request.query_params)
         else:
@@ -274,14 +275,32 @@ class Server(Service, RouterMixin):
                 traceback.print_exception(type(e), e, e.__traceback__)
                 logger.error(e)
 
+    def _check_auth(self, request: StarletteRequest) -> Response | None:
+        if not self.token:
+            return None
+        auth = request.headers.get("Authorization", "")
+        if not auth.startswith("Bearer ") or auth[7:] != self.token:
+            return Response(status_code=401, content="Unauthorized")
+        return None
+
     async def websocket_server_handler(self, ws: WebSocket):
         await ws.accept()
         connection = WebsocketConnection(ws)
-        identity = decode(await ws.receive_text())
-        if not isinstance(identity, dict) or identity.get("op") != Opcode.IDENTIFY:
+        try:
+            raw_text = await asyncio.wait_for(ws.receive_text(), timeout=30)
+            identity = decode(raw_text)
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            return await ws.close(code=3000, reason="Unauthorized")
+        if (
+            not isinstance(identity, dict)
+            or identity.get("op") != Opcode.IDENTIFY
+            or not isinstance(identity.get("body"), dict)
+        ):
             return await ws.close(code=3000, reason="Unauthorized")
         body = identity["body"]
-        token = identity["body"].get("token")
+        token = body.get("token")
         logins = []
         proxy_urls = []
         if token != self.token:
@@ -289,9 +308,8 @@ class Server(Service, RouterMixin):
         for provider in self.providers:
             logins.extend(await provider.get_logins())
             proxy_urls.extend(provider.proxy_urls())
-        sequence = body.get("sequence")
-        if sequence is None:
-            sequence = -1
+        identify = Identify.parse(body)
+        sequence = identify.sn if identify.sn is not None else -1
         await connection.send(
             {"op": Opcode.READY, "body": {"logins": [lo.dump() for lo in logins], "proxy_urls": proxy_urls}}
         )
@@ -316,11 +334,14 @@ class Server(Service, RouterMixin):
             logger.debug(f"Connection closed: {id(connection):x}")
             heartbeat_task.cancel()
             close_task.cancel()
-            self.connections.remove(connection)
+            if connection in self.connections:
+                self.connections.remove(connection)
 
     async def http_server_handler(self, request: StarletteRequest):
+        if resp := self._check_auth(request):
+            return resp
         if not self._adapters and not self.routes:
-            return Response(status_code=404, content=request.path_params["method"])
+            return Response(status_code=404, content=request.path_params["action"])
         action = request.path_params["action"]
         platform = request.headers.get("Satori-Platform")
         self_id = request.headers.get("Satori-User-ID")
@@ -354,6 +375,9 @@ class Server(Service, RouterMixin):
         )
 
     async def proxy_url_handler(self, request: StarletteRequest):
+        if request.method != "GET":
+            if resp := self._check_auth(request):
+                return resp
         url = request.path_params["internal_url"]
         try:
             resp = await self.fetch_proxy(url, request)
@@ -379,25 +403,34 @@ class Server(Service, RouterMixin):
             return Response(status_code=500, content=repr(e))
 
     async def fetch_proxy(self, url: str, request: StarletteRequest | None = None):
+        if url.lower().startswith(("http%3a", "https%3a", "internal%3a")):
+            url = urllib.parse.unquote(url)
         url = url.replace(":/", "://", 1).replace(":///", "://", 1)
-        url = urllib.parse.unquote(url)
+        if request is not None and request.url.query and "?" not in url:
+            url = f"{url}?{request.url.query}"
         if url.startswith("internal:"):
             if mat := INTERNAL_URL_PAT.match(url):
                 platform = mat["platform"]
                 self_id = mat["self_id"]
                 path = mat["path"]
-                if path.startswith("_tmp"):
-                    file = Path(self._tempdir.name) / path[5:]
-                    if file.exists():
-                        return FileResponse(file)
+                if path == "_tmp" or path.startswith("_tmp/"):
+                    root = Path(self._tempdir.name).resolve()
+                    rel = path[5:]
+                    target = (root / rel).resolve()
+                    if not rel or not target.is_relative_to(root):
+                        raise ValueError(f"Invalid internal url: {url}")
+                    if target.is_file():
+                        return FileResponse(target)
+                    raise FileNotFoundError(f"File not found: {rel}")
                 assert request is not None
+                if path.startswith("_api"):
+                    if auth_resp := self._check_auth(request):
+                        return auth_resp
                 for provider in self.providers:
                     if provider.ensure(platform, self_id):
                         return await provider.handle_internal(
                             Request(request, "internal", {}, platform=platform, self_id=self_id), path
                         )
-                if path.startswith("_tmp"):
-                    raise FileNotFoundError(f"File not found: {path[5:]}")
                 raise NotImplementedError(f"Login with {platform}:{self_id} not found")
             raise TypeError(f"Invalid internal url: {url}")
 
@@ -412,35 +445,45 @@ class Server(Service, RouterMixin):
         raise ValueError(f"Unknown proxy url: {url}")
 
     def get_local_file(self, url: str):
-        url = url.split("/")[-1]
-        file = Path(self._tempdir.name) / url
-        if file.exists():
+        root = Path(self._tempdir.name).resolve()
+        name = url.split("/")[-1]
+        file = (root / name).resolve()
+        if file.is_relative_to(root) and file.is_file():
             return file.read_bytes()
 
     async def _default_upload_create_handler(self, request: Request[FormData]):
         res = {}
-        root = Path(self._tempdir.name)
+        root = Path(self._tempdir.name).resolve()
         for _, data in request.params.items():
             if isinstance(data, str):
                 continue
             ext = data.headers["content-type"]
             disp = parse_content_disposition(data.headers["content-disposition"])
+            field_name = disp.get("name")
+            if not field_name:
+                raise ValueError("Missing form-data field name")
             fid = secrets.token_urlsafe(16)
             if "filename" in disp:
-                filename = f"{fid}-{disp['filename']}"
+                safe_filename = sanitize_filename(disp["filename"])
+                filename = f"{fid}-{safe_filename}"
             else:
-                filename = f"{fid}-{disp['name']}{mimetypes.guess_extension(ext) or '.png'}"
-            file = root / filename
-            with file.resolve().open("wb+") as f:
+                safe_field = sanitize_filename(field_name)
+                filename = f"{fid}-{safe_field}{mimetypes.guess_extension(ext) or '.png'}"
+            target = (root / filename).resolve()
+            if not target.is_relative_to(root):
+                raise ValueError(f"Invalid upload target path: {filename!r}")
+            with target.open("wb+") as f:
                 f.write(await data.read())
 
-            res[disp["name"]] = f"internal:{request.platform}/{request.self_id}/_tmp/{filename}"
+            res[field_name] = f"internal:{request.platform}/{request.self_id}/_tmp/{filename}"
 
             loop = asyncio.get_running_loop()
-            loop.call_later(600, file.unlink, True)
+            loop.call_later(600, target.unlink, True)
         return res
 
     async def meta_get_handler(self, request: StarletteRequest):
+        if resp := self._check_auth(request):
+            return resp
         logins = []
         proxy_urls = []
         for provider in self.providers:
@@ -449,10 +492,11 @@ class Server(Service, RouterMixin):
         return JSONResponse(content=Meta(logins=logins, proxy_urls=proxy_urls).dump())
 
     async def webhook_create_handler(self, request: StarletteRequest):
+        if resp := self._check_auth(request):
+            return resp
         body = await request.json()
         url = body["url"]
         token = body.get("token")
-        self.webhooks.append(WebhookEndpoint(url, token))
         proxy_urls = []
         for provider in self.providers:
             proxy_urls.extend(provider.proxy_urls())
@@ -466,14 +510,15 @@ class Server(Service, RouterMixin):
             json={"proxy_urls": proxy_urls},
         ) as resp:
             resp.raise_for_status()
+        self.webhooks.append(WebhookEndpoint(url, token))
         return Response()
 
     async def webhook_delete_handler(self, request: StarletteRequest):
+        if resp := self._check_auth(request):
+            return resp
         body = await request.json()
         url = body["url"]
-        for endpoint in self.webhooks:
-            if endpoint.url == url:
-                self.webhooks.remove(endpoint)
+        self.webhooks = [ep for ep in self.webhooks if ep.url != url]
         return Response()
 
     async def launch(self, manager: Launart):
@@ -531,17 +576,20 @@ class Server(Service, RouterMixin):
             for provider in self.providers:
                 proxy_urls.extend(provider.proxy_urls())
             for hook in self.webhooks:
-                async with self.session.post(
-                    URL(hook.url),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {hook.token or ''}",
-                        "Satori-OpCode": str(Opcode.META.value),
-                    },
-                    json={"proxy_urls": proxy_urls},
-                    timeout=ClientTimeout(hook.timeout or 300),
-                ) as resp:
-                    resp.raise_for_status()
+                try:
+                    async with self.session.post(
+                        URL(hook.url),
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {hook.token or ''}",
+                            "Satori-OpCode": str(Opcode.META.value),
+                        },
+                        json={"proxy_urls": proxy_urls},
+                        timeout=ClientTimeout(hook.timeout or 300),
+                    ) as resp:
+                        resp.raise_for_status()
+                except Exception as e:
+                    logger.error(e)
             await any_completed(
                 manager.status.wait_for_sigexit(),
                 *event_tasks,

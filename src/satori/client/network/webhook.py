@@ -28,11 +28,11 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
 
     async def handle_request(self, req: web.Request):
         header = req.headers
-        auth = header["Authorization"]
-        if not auth.startswith("Bearer"):
-            return web.Response(status=401)
-        token = auth.split(" ", 1)[1]
-        if self.config.token and self.config.token != token:
+        auth = header.get("Authorization", "")
+        if self.config.token:
+            if not auth.startswith("Bearer ") or auth[7:] != self.config.token:
+                return web.Response(status=401)
+        elif auth and not auth.startswith("Bearer"):
             return web.Response(status=401)
         op_code = int(header.get("Satori-OpCode", "0"))
         body = decode(await req.text())
@@ -55,10 +55,15 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
         try:
             event = Event.parse(body)
         except Exception as e:
-            if (
+            login_raw = body.get("login") if isinstance(body, dict) else None
+            if isinstance(body, dict) and (
                 "self_id" in body
-                or ("login" in body and "self_id" in body["login"])
-                or ("login" in body and "user" in body["login"] and "self_id" in body["login"]["user"])
+                or (isinstance(login_raw, dict) and "self_id" in login_raw)
+                or (
+                    isinstance(login_raw, dict)
+                    and isinstance(login_raw.get("user"), dict)
+                    and "self_id" in login_raw["user"]
+                )
             ):
                 logger.warning(f"Failed to parse event: {body}\nCaused by {e!r}")
             else:
@@ -77,6 +82,7 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
         await self.status.wait_for_available()
 
     async def launch(self, manager: Launart):
+        site_started = False
         async with self.stage("preparing"):
             logger.info(f"starting server on {self.config.identity}")
             self.wsgi = web.Application(logger=logger)  # type: ignore
@@ -91,6 +97,8 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
             headers = {
                 "Content-Type": "application/json",
             }
+            if self.config.token:
+                headers["Authorization"] = f"Bearer {self.config.token}"
             aio = Launart.current().get_component(AiohttpClientService)
 
             async with aio.session.request(
@@ -109,6 +117,7 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
                 else:
                     await self.app.post(Event(EventType.LOGIN_ADDED, datetime.now(), login), self)
             await site.start()
+            site_started = True
             await manager.status.wait_for_sigexit()
             logger.info(f"{self.id} Webhook server exiting...")
             self.close_signal.set()
@@ -119,6 +128,6 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
                     await self.app.post(Event(EventType.LOGIN_REMOVED, datetime.now(), v.self_info), self)
 
         async with self.stage("cleanup"):
-            await site.stop()
-            await self.wsgi.shutdown()
-            await self.wsgi.cleanup()
+            if site_started:
+                await site.stop()
+            await runner.cleanup()

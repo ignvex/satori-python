@@ -7,20 +7,41 @@ from typing import Any, Literal, Optional, TypeAlias, TypedDict, TypeVar, Union,
 T = TypeVar("T")
 
 
+_ILLEGAL_XML_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def escape(text: str, inline: bool = False) -> str:
-    result = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    cleaned = _ILLEGAL_XML_CHARS.sub("", text)
+    result = cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     return result.replace('"', "&quot;") if inline else result
 
 
 uc_escape_pat1 = re.compile(r"&#(\d+);")
-uc_escape_pat2 = re.compile(r"&#x([0-9a-f]+);")
-uc_escape_pat3 = re.compile(r"&(amp|#38|#x26);")
+uc_escape_pat2 = re.compile(r"&#x([0-9a-fA-F]+);", re.IGNORECASE)
+uc_escape_pat3 = re.compile(r"&(amp|#0*38|#x0*26);", re.IGNORECASE)
+
+
+def _unescape_cp(raw_val: str, base: int, match_str: str) -> str:
+    if len(raw_val) > 8:
+        return match_str
+    try:
+        cp = int(raw_val, base)
+    except ValueError:
+        return match_str
+    if cp == 38:
+        return match_str
+    if cp < 0x20 and cp not in (0x09, 0x0A, 0x0D):
+        return match_str
+    if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+        return chr(cp)
+    return match_str
 
 
 def unescape(text: str) -> str:
-    result = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"')
-    result = uc_escape_pat1.sub(lambda m: m[0] if m[1] == "38" else chr(int(m[1])), result)
-    result = uc_escape_pat2.sub(lambda m: m[0] if m[1] == "26" else chr(int(m[1], 16)), result)
+    cleaned = _ILLEGAL_XML_CHARS.sub("", text)
+    result = cleaned.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'")
+    result = uc_escape_pat1.sub(lambda m: _unescape_cp(m[1], 10, m[0]), result)
+    result = uc_escape_pat2.sub(lambda m: _unescape_cp(m[1], 16, m[0]), result)
     return uc_escape_pat3.sub("&", result)
 
 
@@ -226,6 +247,7 @@ def select(source: str | list[Element], query: str | list[list[Selector]]) -> li
         query = parse_selector(query)
     if not query:
         return []
+    query = list(query)
     adjacent: list[list[Selector]] = []
     results = []
     for index, elem in enumerate(source):
@@ -357,7 +379,7 @@ def parse_tokens(tokens: list[str | Token], context: dict | None = None) -> list
             while mat := attr_pat.search(token.extra):
                 key = mat.group(1)
                 groupdict = mat.groupdict()
-                v2 = groupdict.get("value2") or groupdict.get("value1")
+                v2 = groupdict["value2"] if groupdict.get("value2") is not None else groupdict.get("value1")
                 curly = groupdict.get("curly")
                 if curly and context is not None:
                     attrs[key] = interpolate(curly, context)

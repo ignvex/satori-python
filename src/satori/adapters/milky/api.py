@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 from satori import Api
+from satori.exception import ActionFailed
 from satori.model import Channel, ChannelType, Login, PageDequeResult, PageResult
 from satori.server import Adapter, Request
 from satori.server.route import (
@@ -93,18 +95,20 @@ def apply(
         if direction != "before":
             raise RuntimeError("Milky adapter only supports direction='before'")
         scene, peer_id = get_scene_and_peer(params["channel_id"])
-        result = await net.call_api(
-            "get_history_messages",
-            {
-                "message_scene": scene,
-                "peer_id": peer_id,
-                "start_message_seq": int(params["next"]) if params.get("next") else None,  # type: ignore
-                "limit": params.get("limit"),
-            },
-        )
+        req_params: dict[str, Any] = {
+            "message_scene": scene,
+            "peer_id": peer_id,
+        }
+        if params.get("next"):
+            req_params["start_message_seq"] = int(params["next"])
+        if params.get("limit") is not None:
+            req_params["limit"] = params["limit"]
+        result = await net.call_api("get_history_messages", req_params)
         if not result:
             return PageDequeResult([])
         messages = [await decode_message(net, item) for item in result.get("messages", [])]
+        order = params.get("order", "asc")
+        messages.sort(key=lambda m: int(m.id) if m.id.isdigit() else 0, reverse=(order == "desc"))
         next_seq = result.get("next_message_seq")
         return PageDequeResult(messages, str(next_seq) if next_seq is not None else None)
 
@@ -223,26 +227,30 @@ def apply(
 
     @adapter.route(Api.GUILD_MEMBER_ROLE_SET)
     async def guild_member_role_set(request: Request[GuildMemberRoleParam]):
+        if request.params["role_id"] != "admin":
+            raise ActionFailed("Milky only supports setting 'admin' role")
         net = net_getter(request.self_id)
         await net.call_api(
-            "set_group_member_admin ",
+            "set_group_member_admin",
             {
                 "group_id": int(request.params["guild_id"]),
                 "user_id": int(request.params["user_id"]),
-                "is_set": request.params["role_id"] == "admin",
+                "is_set": True,
             },
         )
         return
 
     @adapter.route(Api.GUILD_MEMBER_ROLE_UNSET)
     async def guild_member_role_unset(request: Request[GuildMemberRoleParam]):
+        if request.params["role_id"] != "admin":
+            raise ActionFailed("Milky only supports unsetting 'admin' role")
         net = net_getter(request.self_id)
         await net.call_api(
-            "set_group_member_admin ",
+            "set_group_member_admin",
             {
                 "group_id": int(request.params["guild_id"]),
                 "user_id": int(request.params["user_id"]),
-                "is_set": request.params["role_id"] != "admin",
+                "is_set": False,
             },
         )
         return
@@ -265,7 +273,8 @@ def apply(
         if request.params["approve"]:
             await net.call_api("accept_group_request", params)
         else:
-            params["reason"] = request.params.get("comment")
+            if (comment := request.params.get("comment")) is not None:
+                params["reason"] = comment
             await net.call_api("reject_group_request", params)
         return
 
@@ -287,7 +296,9 @@ def apply(
         if scene != "group":
             raise RuntimeError("Reactions only supported in group channels")
         emoji_id = request.params["emoji_id"]
-        if emoji_id.isdigit() and int(emoji_id) < 1000:
+        if ":" in emoji_id and emoji_id.split(":", 1)[0] in ("face", "emoji"):
+            reaction_type, emoji_id = emoji_id.split(":", 1)
+        elif emoji_id.isdigit() and int(emoji_id) < 1000:
             reaction_type = "face"
         else:
             reaction_type = "emoji"
@@ -310,7 +321,9 @@ def apply(
         if scene != "group":
             raise RuntimeError("Reactions only supported in group channels")
         emoji_id = request.params["emoji_id"]
-        if emoji_id.isdigit() and int(emoji_id) < 1000:
+        if ":" in emoji_id and emoji_id.split(":", 1)[0] in ("face", "emoji"):
+            reaction_type, emoji_id = emoji_id.split(":", 1)
+        elif emoji_id.isdigit() and int(emoji_id) < 1000:
             reaction_type = "face"
         else:
             reaction_type = "emoji"
@@ -352,12 +365,13 @@ def apply(
     @adapter.route(Api.FRIEND_APPROVE)
     async def friend_approve(request: Request[ApproveParam]):
         net = net_getter(request.self_id)
-        initiator_uid, is_filtered = request.params["message_id"].split("|")
+        initiator_uid, is_filtered = request.params["message_id"].rsplit("|", 1)
         payload: dict = {"initiator_uid": initiator_uid, "is_filtered": bool(int(is_filtered))}
         if request.params["approve"]:
             await net.call_api("accept_friend_request", payload)
         else:
-            payload["reason"] = request.params.get("comment")
+            if (comment := request.params.get("comment")) is not None:
+                payload["reason"] = comment
             await net.call_api("reject_friend_request", payload)
         return
 

@@ -54,7 +54,7 @@ class Element:
                 _type = typ
             if _type is bool:
                 convert_fields[name] = conv_bool
-            elif _type in (list, dict):
+            elif (get_origin(_type) or _type) in (list, dict):
                 convert_fields[name] = decode
             else:
                 convert_fields[name] = True if _type is str else _type
@@ -110,9 +110,13 @@ class Element:
 
         return "".join(_attr(k, v) for k, v in self._attrs.items())
 
+    def _sync_attrs(self) -> None:
+        for k, v in self.__dict__.items():
+            if not k.startswith("_") and (v is not None or k in self._attrs):
+                self._attrs[k] = v
+
     def dumps(self, strip: bool = False) -> str:
-        if not self._attrs:
-            self._attrs = {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
+        self._sync_attrs()
         if self.tag == "text" and "text" in self._attrs:
             return self._attrs["text"] if strip else escape(self._attrs["text"])
         inner = "".join(c.dumps(strip) for c in self._children)
@@ -127,8 +131,7 @@ class Element:
         return self.dumps()
 
     def __repr__(self) -> str:
-        if not self._attrs:
-            self._attrs = {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
+        self._sync_attrs()
         args = {**self._attrs}
         elem = f"{self.__class__.__name__}(" + ", ".join(f"{k}={v!r}" for k, v in args.items())
         if self._children:
@@ -146,8 +149,7 @@ class Element:
         return self._attrs[key]
 
     def raw(self) -> RawElement:
-        if not self._attrs:
-            self._attrs = {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
+        self._sync_attrs()
         return RawElement(self.tag, self._attrs, [c.raw() for c in self._children])
 
 
@@ -242,11 +244,7 @@ class Link(Element):
         return obj
 
     def __post_call__(self):
-        if not self._children:
-            return
-        if len(self._children) == 1 and isinstance(self._children[0], Text):
-            return
-        raise ValueError("Link can only have one Text child")
+        return
 
     @property
     @override
@@ -265,7 +263,7 @@ class Resource(Element):
     cache: bool | None = None
     timeout: int | None = None
 
-    __names__ = ("src", "title")
+    __names__ = ("src", "title", "cache", "timeout")
 
     @classmethod
     def of(
@@ -306,7 +304,7 @@ class Resource(Element):
             data["width"] = width
         if height is not None and cls in (Image, Video):
             data["height"] = height
-        if duration is not None and cls is Audio:
+        if duration is not None and cls in (Audio, Video):
             data["duration"] = duration
         if poster is not None and cls in (Video, Audio, File):
             data["poster"] = poster
@@ -527,13 +525,13 @@ class Quote(Message):
 class Author(Element):
     """<author> 元素用于表示消息的作者。它的子元素会被渲染为作者的名字。"""
 
-    id: str
+    id: str | None = None
     name: str | None = None
     avatar: str | None = None
 
     @classmethod
     def unpack(cls, attrs: dict[str, Any]):
-        obj = cls(attrs["id"], attrs.get("name"), attrs.get("avatar"))
+        obj = cls(attrs.get("id"), attrs.get("name"), attrs.get("avatar"))
         obj._attrs.update(attrs)
         return obj
 
@@ -567,24 +565,20 @@ class Button(Element):
         return Button("input", text=text, theme=theme)
 
     def attributes(self) -> str:
-        attr = [f' type="{escape(self.type)}"']
-        if self.type == "action":
-            attr.append(escape(f' id="{self.id}"'))
-        if self.type == "link":
-            attr.append(escape(f' href="{self.href}"'))
-        if self.type == "input":
-            attr.append(escape(f' text="{self.text}"'))
+        attr = [f' type="{escape(self.type, True)}"']
+        if self.type == "action" and self.id is not None:
+            attr.append(f' id="{escape(self.id, True)}"')
+        if self.type == "link" and self.href is not None:
+            attr.append(f' href="{escape(self.href, True)}"')
+        if self.type == "input" and self.text is not None:
+            attr.append(f' text="{escape(self.text, True)}"')
         if self.theme:
-            attr.append(escape(f' theme="{self.theme}"'))
+            attr.append(f' theme="{escape(self.theme, True)}"')
         return "".join(attr)
 
     @override
     def __post_call__(self):
-        if not self._children:
-            return
-        if len(self._children) == 1 and isinstance(self._children[0], Text):
-            return
-        raise ValueError("Button can only have one Text child")
+        return
 
 
 @dataclass(init=False, repr=False)
@@ -692,6 +686,7 @@ STYLE_TYPE_MAP = {
     "subscript": Subscript,
     "p": Paragraph,
     "paragraph": Paragraph,
+    "blockquote": Blockquote,
     "br": Br,
 }
 
@@ -702,7 +697,9 @@ def transform(elements: list[RawElement]) -> list[Element]:
     msg = []
     for elem in elements:
         tag = elem.tag()
-        if tag in ELEMENT_TYPE_MAP:
+        if tag in ("br", "newline"):
+            msg.append(Br())
+        elif tag in ELEMENT_TYPE_MAP:
             seg = ELEMENT_TYPE_MAP[tag].unpack(elem.attrs)
             if elem.children:
                 seg(*transform(elem.children))
@@ -714,8 +711,6 @@ def transform(elements: list[RawElement]) -> list[Element]:
             if elem.children:
                 quot(*transform(elem.children))
             msg.append(quot)
-        elif tag in ("br", "newline"):
-            msg.append(Br())
         else:
             custom = Custom(tag, elem.attrs)
             if elem.children:
@@ -739,8 +734,6 @@ def select(elements: Element | list[Element], query: type[TE] | str):
         elements = [elements]
     if isinstance(query, str):
         return transform(select_raw("".join(map(str, elements)), query))
-    if query is Element:
-        return elements
     results = []
     for elem in elements:
         if isinstance(elem, query):
@@ -775,6 +768,7 @@ class _E:
         self.sub = Subscript
         self.br = Br
         self.paragraph = Paragraph
+        self.blockquote = Blockquote
         self.message = Message
         self.quote = Quote
         self.author = Author
@@ -787,7 +781,10 @@ class _E:
 
     def __call__(self, elem: str, context: dict | None = None) -> Custom:
         """创建一个自定义元素"""
-        e = parse(elem, context)[0]
+        parsed = parse(elem, context)
+        if not parsed:
+            raise ValueError(f"Cannot parse element from {elem!r}")
+        e = parsed[0]
         return Custom(e.type, e.attrs, transform(e.children))
 
 

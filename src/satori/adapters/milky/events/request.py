@@ -6,7 +6,7 @@ from satori import EventType
 from satori.model import Channel, ChannelType, Event, Guild, Member, MessageObject, User
 
 from ..utils import group_avatar, user_avatar
-from .base import register_event
+from .base import optional_user, register_event
 
 
 @register_event("friend_request")
@@ -31,7 +31,7 @@ async def group_join_request(login, net, raw):
     data = raw["data"]
     guild_id = str(data["group_id"])
     guild = Guild(guild_id, avatar=group_avatar(guild_id))
-    channel = Channel(guild_id)
+    channel = Channel(guild_id, ChannelType.TEXT)
     user = User(str(data["initiator_id"]), avatar=user_avatar(data["initiator_id"]))
     member = Member(user, avatar=user_avatar(data["initiator_id"]))
     message_id = f"{data['notification_seq']}|join_request|{guild_id}|{1 if data.get('is_filtered') else 0}"
@@ -53,12 +53,12 @@ async def group_invited_join_request(login, net, raw):
     data = raw["data"]
     guild_id = str(data["group_id"])
     guild = Guild(guild_id, avatar=group_avatar(guild_id))
-    channel = Channel(guild_id)
+    channel = Channel(guild_id, ChannelType.TEXT)
     user = User(str(data["target_user_id"]), avatar=user_avatar(data["target_user_id"]))
     member = Member(user, avatar=user.avatar)
-    message_id = f"{data['notification_seq']}|invited_join_request|{guild_id}|0"
+    message_id = f"{data['notification_seq']}|invited_join_request|{guild_id}|{1 if data.get('is_filtered') else 0}"
     message = MessageObject(message_id, "")
-    operator = User(str(data["initiator_id"]), avatar=user_avatar(data["initiator_id"]))
+    operator = optional_user(data.get("initiator_id"))
     return Event(
         EventType.GUILD_MEMBER_REQUEST,
         datetime.fromtimestamp(raw["time"]),
@@ -77,7 +77,7 @@ async def group_invitation(login, net, raw):
     data = raw["data"]
     guild_id = str(data["group_id"])
     guild = Guild(guild_id, avatar=group_avatar(guild_id))
-    channel = Channel(guild_id)
+    channel = Channel(guild_id, ChannelType.TEXT)
     user = User(str(data["initiator_id"]), avatar=user_avatar(data["initiator_id"]))
     message_id = f"{guild_id}|{data['invitation_seq']}"
     message = MessageObject(message_id, "")

@@ -2,15 +2,25 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from datetime import datetime
+from typing import Any
 
 from satori import EventType
-from satori.model import Event, Login, LoginStatus, MessageObject
+from satori.model import Event, Login, LoginStatus, MessageObject, User
 
-from ..utils import MilkyNetwork
+from ..utils import MilkyNetwork, user_avatar
 
 EventHandler = Callable[[Login, MilkyNetwork, dict], Awaitable[Event | None]]
 
 event_handlers: dict[str, EventHandler] = {}
+
+
+def optional_user(raw_uid: Any) -> User | None:
+    if raw_uid is None or isinstance(raw_uid, bool):
+        return None
+    uid_str = str(raw_uid).strip()
+    if not uid_str or uid_str == "0":
+        return None
+    return User(uid_str, avatar=user_avatar(uid_str))
 
 
 def register_event(event_type: str):
@@ -23,16 +33,11 @@ def register_event(event_type: str):
 
 @register_event("bot_offline")
 async def bot_offline(login, net, raw):
+    login.status = LoginStatus.DISCONNECT
+    reason = (raw.get("data") or {}).get("reason", "")
     return Event(
         EventType.LOGIN_UPDATED,
-        datetime.now(),
-        login=Login(
-            sn=login.sn,
-            platform=login.platform,
-            adapter=login.adapter,
-            status=LoginStatus.DISCONNECT,
-            user=login.user,
-            features=login.features.copy(),
-        ),
-        message=MessageObject("", raw["data"]["reason"]),
+        datetime.fromtimestamp(raw.get("time", datetime.now().timestamp())),
+        login=login,
+        message=MessageObject("", reason),
     )

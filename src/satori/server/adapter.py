@@ -41,7 +41,11 @@ class Adapter(Service, RouterMixin, Generic[T]):
 
     async def handle_proxied(self, prefix: str, url: str) -> Response | None:
         async with self.server.session.get(url, ssl=SSL_CTX) as resp:
-            return Response(await resp.read())
+            return Response(
+                await resp.read(),
+                status_code=resp.status,
+                media_type=resp.headers.get("Content-Type"),
+            )
 
     @abstractmethod
     async def get_logins(self) -> list[Login]: ...

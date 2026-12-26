@@ -3,6 +3,7 @@ from .const import EventType as EventType
 from .element import At as At
 from .element import Audio as Audio
 from .element import Author as Author
+from .element import Blockquote as Blockquote
 from .element import Bold as Bold
 from .element import Button as Button
 from .element import Code as Code

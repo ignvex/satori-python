@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any, cast, overload
 from typing_extensions import deprecated
 
@@ -29,6 +30,7 @@ from satori.model import (
     Upload,
     User,
 )
+from satori.parser import escape
 from satori.utils import encode_bytes
 
 from .network.util import validate_response
@@ -37,28 +39,46 @@ if TYPE_CHECKING:
     from .account import Account
 
 
+def _format_message(message: str | Element | Iterable[str | Element]) -> str:
+    if isinstance(message, str):
+        return message
+    if isinstance(message, Element):
+        return str(message)
+    return "".join(escape(i) if isinstance(i, str) else str(i) for i in message)
+
+
 class ApiProtocol:
     def __init__(self, account: Account):
         self.account = account
-        try:
-            self.session = Launart.current().get_component(AiohttpClientService).session
-        except (LookupError, ValueError):
-            self.session = ClientSession()
+        self._fallback_session: ClientSession | None = None
         self.timeout = ClientTimeout(self.account.config.timeout or 300)
+
+    def _get_session(self) -> ClientSession:
+        try:
+            return Launart.current().get_component(AiohttpClientService).session
+        except (LookupError, ValueError):
+            if self._fallback_session is None or self._fallback_session.closed:
+                self._fallback_session = ClientSession()
+            return self._fallback_session
 
     async def download(self, url: str) -> bytes:
         """访问资源链接。"""
         endpoint = self.account.ensure_url(url)
-        aio = Launart.current().get_component(AiohttpClientService)
-        async with aio.session.get(endpoint) as resp:
+        headers: dict[str, str] = {}
+        if self.account.config.token and str(endpoint).startswith(str(self.account.config.api_base)):
+            headers["Authorization"] = f"Bearer {self.account.config.token}"
+        async with self._get_session().get(endpoint, headers=headers or None, timeout=self.timeout) as resp:
             await validate_response(resp, noreturn=True)
             return await resp.read()
 
     async def request_internal(self, url: str, method: str = "GET", **kwargs) -> dict:
         """访问内部链接。"""
         endpoint = self.account.ensure_url(url)
-        aio = Launart.current().get_component(AiohttpClientService)
-        async with aio.session.request(method, endpoint, **kwargs) as resp:
+        headers = dict(kwargs.pop("headers", None) or {})
+        if self.account.config.token and str(endpoint).startswith(str(self.account.config.api_base)):
+            headers.setdefault("Authorization", f"Bearer {self.account.config.token}")
+        kwargs.setdefault("timeout", self.timeout)
+        async with self._get_session().request(method, endpoint, headers=headers or None, **kwargs) as resp:
             return await validate_response(resp)
 
     async def call_api(
@@ -75,23 +95,33 @@ class ApiProtocol:
         }
 
         if multipart:
-            data = FormData(quote_fields=False)
             if params is None:
                 raise TypeError("multipart requires params")
-            headers.pop("Content-Type")
-            for k, v in params.items():
-                if isinstance(v, dict):
-                    data.add_field(k, v["value"], filename=v.get("filename"), content_type=v["content_type"])
-                else:
-                    data.add_field(k, v)
-            async with self.session.post(
-                endpoint,
-                data=data,
-                headers=headers,
-                timeout=self.timeout,
-            ) as resp:
-                return await validate_response(resp)
-        async with self.session.request(
+            managed_files = [
+                v["value"]
+                for v in params.values()
+                if isinstance(v, dict) and getattr(v.get("value"), "_satori_managed_close", False)
+            ]
+            try:
+                data = FormData(quote_fields=False)
+                headers.pop("Content-Type")
+                for k, v in params.items():
+                    if isinstance(v, dict):
+                        data.add_field(k, v["value"], filename=v.get("filename"), content_type=v["content_type"])
+                    else:
+                        data.add_field(k, v)
+                async with self._get_session().post(
+                    endpoint,
+                    data=data,
+                    headers=headers,
+                    timeout=self.timeout,
+                ) as resp:
+                    return await validate_response(resp)
+            finally:
+                for fh in managed_files:
+                    with suppress(Exception):
+                        fh.close()
+        async with self._get_session().request(
             method,
             endpoint,
             data=BytesPayload(
@@ -135,7 +165,7 @@ class ApiProtocol:
             list[MessageObject]: `MessageObject` 对象构成的数组
         """
         channel_id = channel.id if isinstance(channel, Channel) else channel
-        msg = message if isinstance(message, str) else "".join(str(i) for i in message)
+        msg = _format_message(message)
         return await self.message_create(channel_id=channel_id, content=msg, referrer=referrer)
 
     async def send_private_message(
@@ -153,9 +183,7 @@ class ApiProtocol:
         """
         user_id = user.id if isinstance(user, User) else user
         channel = await self.user_channel_create(user_id=user_id)
-        return await self.message_create(
-            channel_id=channel.id, content="".join(str(i) for i in message), referrer=referrer
-        )
+        return await self.message_create(channel_id=channel.id, content=_format_message(message), referrer=referrer)
 
     async def update_message(
         self, channel: str | Channel, message_id: str, message: str | Iterable[str | Element]
@@ -171,7 +199,7 @@ class ApiProtocol:
             None: 该方法无返回值
         """
         channel_id = channel.id if isinstance(channel, Channel) else channel
-        msg = message if isinstance(message, str) else "".join(str(i) for i in message)
+        msg = _format_message(message)
         await self.message_update(
             channel_id=channel_id,
             message_id=message_id,
@@ -843,16 +871,20 @@ class ApiProtocol:
         """
         if args and kwargs:
             raise RuntimeError("upload can't accept both args and kwargs")
-        if args:
-            ids = []
-            for upload in args:
-                ids.append(str(id(upload)))
-            resp = await self.call_api(
-                Api.UPLOAD_CREATE, {name: upload.dump() for name, upload in zip(ids, args)}, multipart=True
+        uploads = args or tuple(kwargs.values())
+        try:
+            if args:
+                ids = [str(id(upload)) for upload in args]
+                resp = await self.call_api(
+                    Api.UPLOAD_CREATE, {name: upload.dump() for name, upload in zip(ids, args)}, multipart=True
+                )
+                return list(resp.values())
+            return await self.call_api(
+                Api.UPLOAD_CREATE, {k: upload.dump() for k, upload in kwargs.items()}, multipart=True
             )
-            return list(resp.values())
-        return await self.call_api(
-            Api.UPLOAD_CREATE, {k: upload.dump() for k, upload in kwargs.items()}, multipart=True
-        )
+        finally:
+            for upload in uploads:
+                if hasattr(upload, "close"):
+                    upload.close()
 
     upload = upload_create

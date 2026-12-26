@@ -59,8 +59,7 @@ class ConsoleAdapter(BaseAdapter[ConsoleConfig]):
                 return JSONResponse({})
             else:
                 return Response(f"Unknown API: {api}", status_code=404)
-        async with self.server.session.get(path) as resp:
-            return Response(await resp.read())
+        return Response(status_code=404, content="Not Found")
 
     async def get_logins(self) -> list[Login]:
         return list(self.app.backend.logins.values())

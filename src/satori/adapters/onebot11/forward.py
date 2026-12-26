@@ -271,8 +271,7 @@ class OneBot11ForwardAdapter(BaseAdapter[OneBot11ForwardConfig]):
     async def handle_internal(self, request: Request, path: str) -> Response:
         if path.startswith("_api"):
             return JSONResponse(await self.call_api(path[5:], await request.origin.json()))
-        async with self.session.get(path) as resp:
-            return Response(await resp.read())
+        return Response(status_code=404, content="Not Found")
 
     async def call_api(self, action: str, params: dict | None = None) -> dict:
         if not self.connection:

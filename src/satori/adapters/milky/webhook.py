@@ -34,6 +34,7 @@ class MilkyWebhookAdapter(MilkyBaseAdapter[MilkyWebhookConfig]):
             self.session = aiohttp.ClientSession()
 
         async with self.stage("blocking"):
+            await self.refresh_login()
             await manager.status.wait_for_sigexit()
 
         async with self.stage("cleanup"):

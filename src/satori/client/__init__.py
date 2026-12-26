@@ -300,8 +300,10 @@ class App(Service):
             logger.info(f"account removed: {account}")
             account.connected.clear()
             await self.account_update(account, event.login.status)
-            del self.accounts[login_sn]
-            del conn.accounts[login_sn]
+            if self.accounts.get(login_sn) is account and account.self_info.status == LoginStatus.OFFLINE:
+                del self.accounts[login_sn]
+            if conn.accounts.get(login_sn) is account and account.self_info.status == LoginStatus.OFFLINE:
+                del conn.accounts[login_sn]
 
     async def launch(self, manager: Launart):
         for conn in self.connections:

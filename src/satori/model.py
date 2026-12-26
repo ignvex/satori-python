@@ -1,7 +1,9 @@
+import io
 import mimetypes
 import sys
 import typing
 from collections.abc import AsyncIterable, Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import IntEnum
@@ -44,14 +46,15 @@ class ModelBase:
         return obj
 
     def __init_subclass__(cls, **kwargs):
-        has_converter = False
+        converters: dict[str, Callable[[Any], Any]] = {}
         keys = set()
         for c in cls.__mro__[-1::-1]:
             if c is Generic:
                 _generic_init_subclass(cls, **kwargs)
-            if getattr(c, "__converter__", None):
-                has_converter = True
+            if conv := getattr(c, "__converter__", None):
+                converters.update(conv)
             keys.update(getattr(c, "__annotations__", {}).keys())
+        cls.__converter__ = converters
         keys = frozenset({k for k in keys if not (k.startswith("_") and k not in {"_type", "_data"})})
 
         def parse1(cls_: type[Self], raw: dict, _keys=keys) -> Self:
@@ -60,13 +63,13 @@ class ModelBase:
             obj._raw_data = raw
             return obj
 
-        def parse2(cls_: type[Self], raw: dict, _keys=keys) -> Self:
+        def parse2(cls_: type[Self], raw: dict, _keys=keys, _converters=converters) -> Self:
             data = {}
             cls_.before_parse(raw)
             for name in _keys:
                 if name in raw and raw[name] is not None:
-                    if name in cls_.__converter__:
-                        data[name] = cls_.__converter__[name](raw[name])
+                    if name in _converters:
+                        data[name] = _converters[name](raw[name])
                     else:
                         data[name] = raw[name]
             obj = cls_(**data)  # type: ignore
@@ -74,7 +77,7 @@ class ModelBase:
             return obj
 
         if "parse" not in cls.__dict__:
-            if has_converter:
+            if converters:
                 cls.parse = classmethod(parse2)  # type: ignore
             else:
                 cls.parse = classmethod(parse1)  # type: ignore
@@ -374,6 +377,19 @@ class EmojiObject(ModelBase):
         return Emoji(self.id, self.name)
 
 
+def _raw_element_from_dict(item: dict) -> RawElement:
+    children = [
+        _raw_element_from_dict(child) if isinstance(child, dict) else child for child in (item.get("children") or [])
+    ]
+    return RawElement(item["type"], item.get("attrs") or {}, *children)
+
+
+def _parse_event_login(raw: dict) -> Login:
+    if "platform" in raw and ("user" in raw or "self_id" in raw):
+        return Login.parse(raw)
+    return LoginPartial.parse(raw)
+
+
 @dataclass(slots=True)
 class MessageObject(ModelBase):
     id: str
@@ -420,7 +436,7 @@ class MessageObject(ModelBase):
     @classmethod
     def before_parse(cls, raw: dict):
         if "elements" in raw and "content" not in raw:
-            content = [RawElement(*item.values()) for item in raw["elements"]]
+            content = [_raw_element_from_dict(item) for item in raw["elements"]]
             raw["content"] = "".join(str(i) for i in content)
 
     __converter__ = {
@@ -479,7 +495,7 @@ class Event(ModelBase):
         "button": ButtonInteraction.parse,
         "channel": Channel.parse,
         "guild": Guild.parse,
-        "login": Login.parse,
+        "login": _parse_event_login,
         "member": Member.parse,
         "message": MessageObject.parse,
         "operator": User.parse,
@@ -492,17 +508,19 @@ class Event(ModelBase):
     def before_parse(cls, raw: dict):
         if "id" in raw and "sn" not in raw:
             raw["sn"] = raw["id"]
-        if "platform" in raw and "self_id" in raw and "login" not in raw:
+        if "platform" in raw and "self_id" in raw and not isinstance(raw.get("login"), dict):
             raw["login"] = {
                 "sn": 0,
                 "platform": raw["platform"],
                 "user": {"id": raw["self_id"]},
                 "status": LoginStatus.ONLINE,
             }
-        if "self_id" in raw and not raw.get("login", {}).get("user"):
-            if "login" not in raw:
-                raw["login"] = {"sn": 0, "status": LoginStatus.ONLINE, "platform": raw.get("platform", "unknown")}
-            raw["login"]["user"] = {"id": raw["self_id"]}
+        login_raw = raw.get("login")
+        if "self_id" in raw and (not isinstance(login_raw, dict) or not login_raw.get("user")):
+            if not isinstance(login_raw, dict):
+                login_raw = {"sn": 0, "status": LoginStatus.ONLINE, "platform": raw.get("platform", "unknown")}
+                raw["login"] = login_raw
+            login_raw["user"] = {"id": raw["self_id"]}
 
     @property
     def platform(self):
@@ -613,21 +631,61 @@ Direction: TypeAlias = Literal["before", "after", "around"]
 Order: TypeAlias = Literal["asc", "desc"]
 
 
+class _ManagedBinaryFile(io.BufferedReader):
+    _satori_managed_close: ClassVar[bool] = True
+
+    def __del__(self) -> None:
+        if not self.closed:
+            with suppress(Exception):
+                self.close()
+
+
 @dataclass(slots=True)
 class Upload:
     file: bytes | IO[bytes] | PathLike
     mimetype: str = "image/png"
     name: str | None = None
+    max_size: int | None = None
+    _opened_files: list[IO[bytes]] = field(init=False, default_factory=list, repr=False, compare=False, hash=False)
 
     def __post_init__(self):
         if isinstance(self.file, PathLike):
             self.mimetype = mimetypes.guess_type(str(self.file))[0] or self.mimetype
-            self.name = Path(self.file).name
+            if self.name is None:
+                self.name = Path(self.file).name
 
     def dump(self):
         file = self.file
 
         if isinstance(file, PathLike):
-            file = open(file, "rb")
+            path = Path(file)
+            if self.max_size is not None:
+                size = path.stat().st_size
+                if size > self.max_size:
+                    raise ValueError(f"Upload file size {size} exceeds max_size {self.max_size}")
+            raw = io.FileIO(path, "rb")
+            try:
+                opened = _ManagedBinaryFile(raw)
+            except Exception:
+                raw.close()
+                raise
+            self._opened_files.append(opened)
+            file = opened
+        elif (
+            self.max_size is not None and isinstance(file, (bytes, bytearray, memoryview)) and len(file) > self.max_size
+        ):
+            raise ValueError(f"Upload payload size {len(file)} exceeds max_size {self.max_size}")
 
         return {"value": file, "filename": self.name, "content_type": self.mimetype}
+
+    def close(self) -> None:
+        while self._opened_files:
+            fh = self._opened_files.pop()
+            with suppress(Exception):
+                fh.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.close()

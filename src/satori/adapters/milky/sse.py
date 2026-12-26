@@ -24,6 +24,8 @@ class MilkySSEAdapter(MilkyBaseAdapter):
         if config.token_in_query and self.token:
             self.event_url = self.event_url.update_query(access_token=self.token)
         self.close_signal = asyncio.Event()
+        self._consumer_task: asyncio.Task[None] | None = None
+        self._event_queue: asyncio.Queue[dict] | None = None
 
     async def launch(self, manager: Launart):
         async with self.stage("preparing"):
@@ -33,6 +35,11 @@ class MilkySSEAdapter(MilkyBaseAdapter):
             await self.connection_daemon(manager, self.session)
 
         async with self.stage("cleanup"):
+            self._event_queue = None
+            if self._consumer_task is not None and not self._consumer_task.done():
+                self._consumer_task.cancel()
+                await asyncio.gather(self._consumer_task, return_exceptions=True)
+            self._consumer_task = None
             if self.session:
                 await self.session.close()
             self.session = None
@@ -50,7 +57,8 @@ class MilkySSEAdapter(MilkyBaseAdapter):
                 headers.setdefault("Authorization", f"Bearer {self.token}")
             connected_at: float | None = None
             try:
-                async with session.get(self.event_url, headers=headers) as response:
+                sse_timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=None)
+                async with session.get(self.event_url, headers=headers, timeout=sse_timeout) as response:
                     if response.status != 200:
                         logger.error(f"Milky SSE adapter connect failed with status {response.status}")
                         if 400 <= response.status < 500:
@@ -99,42 +107,55 @@ class MilkySSEAdapter(MilkyBaseAdapter):
         """Read and parse SSE stream without external dependencies."""
         event_type: str | None = None
         data_buffer: list[str] = []
+        queue: asyncio.Queue[dict] = asyncio.Queue(maxsize=self.event_queue_maxsize)
+        consumer_task = asyncio.create_task(self._consume_events(queue))
+        self._event_queue = queue
+        self._consumer_task = consumer_task
+        try:
+            async for line_bytes in response.content:
+                line = line_bytes.decode("utf-8").rstrip("\r\n")
 
-        async for line_bytes in response.content:
-            line = line_bytes.decode("utf-8").rstrip("\r\n")
+                if not line:
+                    # Empty line indicates end of event
+                    if data_buffer:
+                        data_str = "\n".join(data_buffer)
+                        await self._dispatch_sse_event(event_type, data_str)
+                    event_type = None
+                    data_buffer = []
+                    continue
 
-            if not line:
-                # Empty line indicates end of event
-                if data_buffer:
-                    data_str = "\n".join(data_buffer)
-                    await self._dispatch_sse_event(event_type, data_str)
-                event_type = None
-                data_buffer = []
-                continue
+                if line.startswith(":"):
+                    # Comment line, ignore
+                    continue
 
-            if line.startswith(":"):
-                # Comment line, ignore
-                continue
+                if ":" in line:
+                    field, _, value = line.partition(":")
+                    # Remove leading space from value if present
+                    if value.startswith(" "):
+                        value = value[1:]
+                else:
+                    field = line
+                    value = ""
 
-            if ":" in line:
-                field, _, value = line.partition(":")
-                # Remove leading space from value if present
-                if value.startswith(" "):
-                    value = value[1:]
-            else:
-                field = line
-                value = ""
-
-            if field == "event":
-                event_type = value
-            elif field == "data":
-                data_buffer.append(value)
-            elif field == "id":
-                # Event ID, could be used for reconnection
-                pass
-            elif field == "retry":
-                # Retry interval, could be implemented if needed
-                pass
+                if field == "event":
+                    event_type = value
+                elif field == "data":
+                    data_buffer.append(value)
+                elif field == "id":
+                    # Event ID, could be used for reconnection
+                    pass
+                elif field == "retry":
+                    # Retry interval, could be implemented if needed
+                    pass
+            self._event_queue = None
+            await queue.join()
+        finally:
+            if self._event_queue is queue:
+                self._event_queue = None
+            consumer_task.cancel()
+            await asyncio.gather(consumer_task, return_exceptions=True)
+            if self._consumer_task is consumer_task:
+                self._consumer_task = None
 
     async def _dispatch_sse_event(self, event_type: str | None, data: str):
         """Dispatch a parsed SSE event."""
@@ -147,7 +168,10 @@ class MilkySSEAdapter(MilkyBaseAdapter):
             return
         if not isinstance(payload, dict):
             return
-        await self.handle_event(payload)
+        if self._event_queue is not None:
+            self._enqueue_event(self._event_queue, payload)
+        else:
+            await self._process_event_safely(payload)
 
     async def _handle_disconnect(self):
         await super()._handle_disconnect()

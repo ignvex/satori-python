@@ -302,8 +302,7 @@ class OneBot11ReverseAdapter(BaseAdapter[OneBot11ReverseConfig]):
         if path.startswith("_api"):
             self_id = request.self_id
             return JSONResponse(await self.connections[self_id].call_api(path[5:], await request.origin.json()))
-        async with self.server.session.get(path) as resp:
-            return Response(await resp.read())
+        return Response(status_code=404, content="Not Found")
 
     def __str__(self):
         return self.id
