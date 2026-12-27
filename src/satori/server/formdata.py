@@ -7,7 +7,10 @@ def parse_content_disposition(header_value):
         parameters = match.groupdict()["parameters"]
         parsed_data = {}
         for param in parameters.split(";"):
-            key, value = param.strip().split("=")
+            param = param.strip()
+            if not param:
+                continue
+            key, value = param.split("=", 1)
             parsed_data[key.strip('"')] = value.strip('"')
         return parsed_data
     raise ValueError(header_value)

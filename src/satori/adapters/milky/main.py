@@ -53,7 +53,7 @@ class MilkyWebsocketAdapter(MilkyBaseAdapter):
             if self.token:
                 headers.setdefault("Authorization", f"Bearer {self.token}")
             try:
-                self.connection = await session.ws_connect(self.event_url, headers=headers)
+                self.connection = await session.ws_connect(self.event_url, headers=headers, heartbeat=30.0)
             except Exception as e:
                 logger.error(f"Milky adapter websocket connect failed: {e}")
                 if not await policy.sleep():

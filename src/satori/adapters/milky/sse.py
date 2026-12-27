@@ -50,7 +50,8 @@ class MilkySSEAdapter(MilkyBaseAdapter):
                 headers.setdefault("Authorization", f"Bearer {self.token}")
             connected_at: float | None = None
             try:
-                async with session.get(self.event_url, headers=headers) as response:
+                timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=None)
+                async with session.get(self.event_url, headers=headers, timeout=timeout) as response:
                     if response.status != 200:
                         logger.error(f"Milky SSE adapter connect failed with status {response.status}")
                         if 400 <= response.status < 500:
