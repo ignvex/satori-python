@@ -40,25 +40,39 @@ if TYPE_CHECKING:
 class ApiProtocol:
     def __init__(self, account: Account):
         self.account = account
-        try:
-            self.session = Launart.current().get_component(AiohttpClientService).session
-        except (LookupError, ValueError):
-            self.session = ClientSession()
+        self._session: ClientSession | None = None
         self.timeout = ClientTimeout(self.account.config.timeout or 300)
+
+    @property
+    def session(self) -> ClientSession:
+        try:
+            if (s := Launart.current().get_component(AiohttpClientService).session) is not None:
+                return s
+        except (LookupError, ValueError):
+            pass
+        if self._session is None or self._session.closed:
+            self._session = ClientSession()
+        return self._session
 
     async def download(self, url: str) -> bytes:
         """访问资源链接。"""
         endpoint = self.account.ensure_url(url)
-        aio = Launart.current().get_component(AiohttpClientService)
-        async with aio.session.get(endpoint) as resp:
+        headers = None
+        if self.account.config.token and str(endpoint).startswith(f"{self.account.config.api_base}/"):
+            headers = {"Authorization": f"Bearer {self.account.config.token}"}
+        async with self.session.get(endpoint, headers=headers, timeout=self.timeout) as resp:
             await validate_response(resp, noreturn=True)
             return await resp.read()
 
     async def request_internal(self, url: str, method: str = "GET", **kwargs) -> dict:
         """访问内部链接。"""
         endpoint = self.account.ensure_url(url)
-        aio = Launart.current().get_component(AiohttpClientService)
-        async with aio.session.request(method, endpoint, **kwargs) as resp:
+        raw_headers = kwargs.pop("headers", None)
+        headers = dict(raw_headers) if raw_headers is not None else {}
+        if self.account.config.token and str(endpoint).startswith(f"{self.account.config.api_base}/"):
+            headers.setdefault("Authorization", f"Bearer {self.account.config.token}")
+        kwargs.setdefault("timeout", self.timeout)
+        async with self.session.request(method, endpoint, headers=headers or None, **kwargs) as resp:
             return await validate_response(resp)
 
     async def call_api(

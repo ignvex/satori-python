@@ -23,11 +23,11 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
 
     async def handle_request(self, req: web.Request):
         header = req.headers
-        auth = header["Authorization"]
-        if not auth.startswith("Bearer"):
-            return web.Response(status=401)
-        token = auth.split(" ", 1)[1]
-        if self.config.token and self.config.token != token:
+        auth = header.get("Authorization", "")
+        if self.config.token:
+            if not auth.startswith("Bearer ") or auth[7:] != self.config.token:
+                return web.Response(status=401)
+        elif auth and not auth.startswith("Bearer"):
             return web.Response(status=401)
         op_code = int(header.get("Satori-OpCode", "0"))
         body = decode(await req.text())
@@ -86,6 +86,8 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
             headers = {
                 "Content-Type": "application/json",
             }
+            if self.config.token:
+                headers["Authorization"] = f"Bearer {self.config.token}"
             aio = Launart.current().get_component(AiohttpClientService)
 
             async with aio.session.request(
@@ -114,6 +116,4 @@ class WebhookNetwork(BaseNetwork[WebhookInfo]):
                     await self.app.post(Event(EventType.LOGIN_REMOVED, datetime.now(), v.self_info), self)
 
         async with self.stage("cleanup"):
-            await site.stop()
-            await self.wsgi.shutdown()
-            await self.wsgi.cleanup()
+            await runner.cleanup()

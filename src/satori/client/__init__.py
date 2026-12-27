@@ -300,12 +300,12 @@ class App(Service):
                     traceback.print_exc()
                     task.cancel()
 
-        if event.type == EventType.LOGIN_REMOVED:
+        if event.type == EventType.LOGIN_REMOVED and account.self_info is event.login:
             logger.info(f"account removed: {account}")
             account.connected.clear()
             await self.account_update(account, event.login.status)
-            del self.accounts[login_sn]
-            del conn.accounts[login_sn]
+            self.accounts.pop(login_sn, None)
+            conn.accounts.pop(login_sn, None)
 
     async def launch(self, manager: Launart):
         for conn in self.connections:

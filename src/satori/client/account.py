@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from typing_extensions import Generic, TypeVar  # noqa: UP035
+from urllib.parse import quote
 
 from yarl import URL
 
@@ -69,10 +70,10 @@ class Account(Generic[TP]):
             - 链接开头出现在 proxy_urls 中的某一项
         """
         if url.startswith("internal:"):
-            return self.config.api_base / "proxy" / url.lstrip("/")
+            return URL(f"{self.config.api_base}/proxy/{quote(url, safe='')}", encoded=True)
         for proxy_url in self.proxy_urls:
             if url.startswith(proxy_url):
-                return self.config.api_base / "proxy" / url.lstrip("/")
+                return URL(f"{self.config.api_base}/proxy/{quote(url, safe='')}", encoded=True)
         ans = URL(url)
         if not ans.scheme:
             ans = URL(f"http://{url}")

@@ -36,7 +36,8 @@ class WsNetwork(BaseNetwork[WebsocketsInfo]):
             else:
                 logger.trace(f"Failed to parse event: {raw}\nCaused by {e!r}")
         else:
-            self.sequence = event.sn
+            if event.sn > 0 or self.sequence < 0:
+                self.sequence = event.sn
             await self.app.post(event, self)
 
     async def message_receive(self):
@@ -94,7 +95,11 @@ class WsNetwork(BaseNetwork[WebsocketsInfo]):
             logger.error(f"Error while sending IDENTIFY event: {e!r}")
             return False
 
-        resp = await self.connection.receive()
+        try:
+            resp = await asyncio.wait_for(self.connection.receive(), timeout=30)
+        except asyncio.TimeoutError:
+            logger.error(f"{self.id} Timed out waiting for READY payload")
+            return False
         if resp.type != aiohttp.WSMsgType.TEXT:
             logger.error(f"Received unexpected payload: {resp}")
             return False
@@ -104,6 +109,12 @@ class WsNetwork(BaseNetwork[WebsocketsInfo]):
             return False
         ready = Ready.parse(data["body"])
         self.proxy_urls = ready.proxy_urls
+        active_ids = {login.identifier for login in ready.logins}
+        for stale_id, stale_acc in list(self.accounts.items()):
+            if stale_id not in active_ids:
+                stale_acc.connected.clear()
+                stale_acc.self_info.status = LoginStatus.OFFLINE
+                await self.app.post(Event(EventType.LOGIN_REMOVED, datetime.now(), stale_acc.self_info), self)
         for login in ready.logins:
             if login.identifier in self.accounts:
                 await self.app.post(Event(EventType.LOGIN_UPDATED, datetime.now(), login), self)
@@ -121,6 +132,8 @@ class WsNetwork(BaseNetwork[WebsocketsInfo]):
                 await self.send({"op": 1})
             except Exception as e:
                 logger.error(f"Error while sending heartbeat: {e!r}")
+                await self.connection_closed()
+                return
             await asyncio.sleep(9)
 
     async def _mark_accounts(self, status: LoginStatus, *, removed: bool = False):
@@ -142,7 +155,6 @@ class WsNetwork(BaseNetwork[WebsocketsInfo]):
                 await self._mark_accounts(LoginStatus.RECONNECT)
                 async with session.ws_connect(self.config.ws_base / "events", timeout=300) as self.connection:
                     logger.debug(f"{self.id} Websocket client connected")
-                    await self._mark_accounts(LoginStatus.CONNECT)
                     self.close_signal.clear()
                     result = await self._authenticate()
                     if not result:

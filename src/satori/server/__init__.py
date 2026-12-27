@@ -400,8 +400,11 @@ class Server(Service, RouterMixin):
             return Response(status_code=500, content=repr(e))
 
     async def fetch_proxy(self, url: str, request: StarletteRequest | None = None):
+        if url.lower().startswith(("http%3a", "https%3a", "internal%3a")):
+            url = urllib.parse.unquote(url)
         url = url.replace(":/", "://", 1).replace(":///", "://", 1)
-        url = urllib.parse.unquote(url)
+        if request is not None and request.url.query and "?" not in url:
+            url = f"{url}?{request.url.query}"
         if url.startswith("internal:"):
             if mat := INTERNAL_URL_PAT.match(url):
                 platform = mat["platform"]
